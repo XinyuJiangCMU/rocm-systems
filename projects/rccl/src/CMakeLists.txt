@@ -302,6 +302,7 @@ set(SRC_FILES
   include/plugin/gin/gin_v13.h
   misc/alt_rsmi.cc
   misc/archinfo.cc
+  misc/ncclbufcache.cc
   misc/argcheck.cc
   misc/api_trace.c
   misc/api_trace.cc

@@ -714,6 +714,13 @@ static inline ncclResult_t ncclCuMemMapAndSetAccess(void *ptr, size_t size,
 }
 #endif
 
+// --- Device-buffer reuse cache (ROCm legacy hipExtMallocWithFlags path) ---
+// Implemented in src/misc/ncclbufcache.cc. Gated by !ncclCuMemEnable() at the
+// call sites so the CUDA/cuMem path is untouched. See that file for rationale.
+extern "C" bool ncclBufCacheTake(void** ptr, size_t size, int dev, unsigned flags);
+extern "C" void ncclBufCacheRecord(void* ptr, size_t size, int dev, unsigned flags);
+extern "C" bool ncclBufCachePut(void* ptr, size_t size, int dev);
+
 template <typename T>
 ncclResult_t ncclCudaMallocDebug(T** ptr, size_t nelem, const char *filefunc, int line,
                                  struct ncclMemManager* manager,
@@ -727,7 +734,13 @@ ncclResult_t ncclCudaMallocDebug(T** ptr, size_t nelem, const char *filefunc, in
     if (ncclCuMemEnable()) {
       NCCLCHECKGOTO(ncclCuMemAlloc((void **)ptr, NULL, ncclCuMemHandleType, nelem*ncclSizeOfT<T>(), manager, memType), result, finish);
     } else {
-      CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, nelem*ncclSizeOfT<T>(), flags), result, finish);
+      size_t reuseSz = nelem*ncclSizeOfT<T>();
+      int reuseDev = -1;
+      CUDACHECK(hipGetDevice(&reuseDev));
+      if (!ncclBufCacheTake((void**)ptr, reuseSz, reuseDev, flags)) {
+        CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, reuseSz, flags), result, finish);
+        ncclBufCacheRecord((void*)*ptr, reuseSz, reuseDev, flags);
+      }
     }
   }
 finish:
@@ -768,7 +781,13 @@ ncclResult_t ncclCudaCallocDebug(T** ptr, size_t nelem, const char *filefunc, in
     if (ncclCuMemEnable()) {
       NCCLCHECKGOTO(ncclCuMemAlloc((void **)ptr, NULL, ncclCuMemHandleType, nelem*ncclSizeOfT<T>(), manager, memType), result, finish);
     } else {
-      CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, nelem*ncclSizeOfT<T>(), flags), result, finish);
+      size_t reuseSz = nelem*ncclSizeOfT<T>();
+      int reuseDev = -1;
+      CUDACHECK(hipGetDevice(&reuseDev));
+      if (!ncclBufCacheTake((void**)ptr, reuseSz, reuseDev, flags)) {
+        CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, reuseSz, flags), result, finish);
+        ncclBufCacheRecord((void*)*ptr, reuseSz, reuseDev, flags);
+      }
     }
     CUDACHECKGOTO(cudaMemsetAsync(*ptr, 0, nelem*ncclSizeOfT<T>(), stream), result, finish);
     CUDACHECKGOTO(cudaStreamSynchronize(stream), result, finish);
@@ -827,7 +846,13 @@ ncclResult_t ncclCudaCallocAsyncDebug(T** ptr, size_t nelem, hipStream_t stream,
     if (ncclCuMemEnable()) {
       NCCLCHECKGOTO(ncclCuMemAlloc((void **)ptr, NULL, ncclCuMemHandleType, nelem*ncclSizeOfT<T>(), manager, memType), result, finish);
     } else {
-      CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, nelem*ncclSizeOfT<T>(), flags), result, finish);
+      size_t reuseSz = nelem*ncclSizeOfT<T>();
+      int reuseDev = -1;
+      CUDACHECK(hipGetDevice(&reuseDev));
+      if (!ncclBufCacheTake((void**)ptr, reuseSz, reuseDev, flags)) {
+        CUDACHECKGOTO(hipExtMallocWithFlags((void**)ptr, reuseSz, flags), result, finish);
+        ncclBufCacheRecord((void*)*ptr, reuseSz, reuseDev, flags);
+      }
     }
     CUDACHECKGOTO(cudaMemsetAsync(*ptr, 0, nelem*ncclSizeOfT<T>(), stream), result, finish);
   }
@@ -928,16 +953,20 @@ ncclResult_t ncclCudaFree(T* ptr, struct ncclMemManager* manager, int numSegment
   TRACE(NCCL_ALLOC, "Cuda Free pointer %p", ptr);
 
   // get the size of the allocation for tracking
+  size_t bufReuseSize = 0;
+  int bufReuseDev = -1;
   {
      CUdeviceptr baseAddress;
      size_t retrievedSize;
 
      CUDACHECK(cuMemGetAddressRange(&baseAddress, &retrievedSize, ptr));
+     bufReuseSize = retrievedSize;   // positive allocation size (BEFORE the tracker negation below)
      retrievedSize *= -1;
 
      if (ptr == baseAddress) {
         int dev;
         CUDACHECK(hipGetDevice(&dev));
+        bufReuseDev = dev;
         if (dev < MAX_ALLOC_TRACK_NGPU) {
            __atomic_fetch_add(&allocTracker[dev].totalAlloc, -1, __ATOMIC_RELAXED);
            __atomic_fetch_add(&allocTracker[dev].totalAllocSize, retrievedSize, __ATOMIC_RELAXED);
@@ -954,7 +983,14 @@ ncclResult_t ncclCudaFree(T* ptr, struct ncclMemManager* manager, int numSegment
       result = ncclUnhandledCudaError;
       goto finish;
     } else {
-      CUDACHECKGOTO(cudaFree(ptr), result, finish);
+      // Retain in the device-buffer reuse cache instead of returning pages to the
+      // ROCm allocator (which does not give them back on gfx9xx). On a miss /
+      // over-budget / untracked ptr, fall through to a real hipFree.
+      if (bufReuseDev >= 0 && ncclBufCachePut((void*)ptr, bufReuseSize, bufReuseDev)) {
+        // retained; do not free
+      } else {
+        CUDACHECKGOTO(cudaFree(ptr), result, finish);
+      }
     }
   }
 finish:
